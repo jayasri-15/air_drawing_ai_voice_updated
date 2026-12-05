@@ -1,168 +1,392 @@
+
 import cv2
 import mediapipe as mp
 import numpy as np
 import speech_recognition as sr
+import math
+import time
 
-cap = cv2.VideoCapture(0)
+# ================= CAMERA SETUP =================
+WIDTH, HEIGHT = 640, 480
 
+
+def open_camera():
+    # Try common Windows camera backends and indexes
+    for backend in [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]:
+        for camera_index in [0, 1, 2]:
+            camera = cv2.VideoCapture(camera_index, backend)
+
+            if not camera.isOpened():
+                camera.release()
+                continue
+
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+            camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            # Wait for a valid frame
+            for _ in range(15):
+                success, frame = camera.read()
+
+                if success and frame is not None and frame.size > 0:
+                    print(f"Camera opened successfully: index {camera_index}")
+                    return camera
+
+                time.sleep(0.1)
+
+            camera.release()
+
+    raise RuntimeError(
+        "Cannot capture camera frames. Close other camera apps and check "
+        "Windows Settings > Privacy & security > Camera."
+    )
+
+
+cap = open_camera()
+
+# ================= MEDIAPIPE SETUP =================
 mp_hands = mp.solutions.hands
-hands = mp_hands.Hands()
 mp_draw = mp.solutions.drawing_utils
 
-canvas = np.zeros((480, 640, 3), dtype=np.uint8)
+hands = mp_hands.Hands(
+    static_image_mode=False,
+    max_num_hands=1,
+    model_complexity=1,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
 
-color = (255, 255, 255)
+# ================= DRAWING SETTINGS =================
+canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+
+color = (0, 0, 255)
 brush_size = 5
-prev_x, prev_y = 0, 0
 
-# ✨ Undo storage
+prev_x = None
+prev_y = None
+smooth_x = None
+smooth_y = None
+
+SMOOTHING = 0.65
+
 strokes = []
 current_stroke = []
 
-# 🎤 Voice setup
 recognizer = sr.Recognizer()
+
+
+# ================= HELPER FUNCTIONS =================
+def get_distance(x1, y1, x2, y2):
+    return math.hypot(x2 - x1, y2 - y1)
+
+
+def reset_tracking():
+    global prev_x, prev_y, smooth_x, smooth_y
+    prev_x = prev_y = None
+    smooth_x = smooth_y = None
+
+
+def finish_stroke():
+    global current_stroke
+
+    if current_stroke:
+        strokes.append(current_stroke.copy())
+        current_stroke = []
+
+
+def draw_smooth_line(image, x1, y1, x2, y2, ink, thickness):
+    x1, y1, x2, y2 = map(int, (x1, y1, x2, y2))
+    thickness = max(1, int(thickness))
+    radius = max(1, thickness // 2)
+
+    cv2.line(
+        image, (x1, y1), (x2, y2),
+        ink, thickness, cv2.LINE_AA
+    )
+
+    cv2.circle(
+        image, (x1, y1), radius, ink, -1, cv2.LINE_AA
+    )
+
+    cv2.circle(
+        image, (x2, y2), radius, ink, -1, cv2.LINE_AA
+    )
+
+
+def redraw_canvas():
+    global canvas
+    canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+
+    for stroke in strokes:
+        for x1, y1, x2, y2, ink, thickness in stroke:
+            draw_smooth_line(
+                canvas, x1, y1, x2, y2, ink, thickness
+            )
+
 
 def get_voice_command():
     try:
         with sr.Microphone() as source:
             print("Listening...")
-            audio = recognizer.listen(source, phrase_time_limit=2)
-            text = recognizer.recognize_google(audio)
-            print("You said:", text)
-            return text.lower()
-    except:
+            recognizer.adjust_for_ambient_noise(source, duration=0.3)
+            audio = recognizer.listen(
+                source, timeout=3, phrase_time_limit=2
+            )
+
+        command = recognizer.recognize_google(audio).lower()
+        print("You said:", command)
+        return command
+
+    except Exception as error:
+        print("Voice command unavailable:", error)
         return ""
 
-# 📏 Distance function
-def get_distance(x1, y1, x2, y2):
-    return ((x2 - x1)**2 + (y2 - y1)**2) ** 0.5
 
-while True:
-    success, img = cap.read()
-    img = cv2.flip(img, 1)
+def clear_canvas():
+    global canvas, strokes, current_stroke
 
-    # 🎨 Buttons
-    cv2.rectangle(img, (0,0), (100,50), (0,0,255), -1)
-    cv2.rectangle(img, (100,0), (200,50), (0,255,0), -1)
-    cv2.rectangle(img, (200,0), (300,50), (255,0,0), -1)
-    cv2.rectangle(img, (300,0), (400,50), (0,0,0), -1)
+    canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    strokes = []
+    current_stroke = []
+    reset_tracking()
 
-    cv2.putText(img, "RED", (10,30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
-    cv2.putText(img, "GREEN", (110,30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,0), 2)
-    cv2.putText(img, "BLUE", (210,30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
-    cv2.putText(img, "ERASE", (310,30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
 
-    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    result = hands.process(rgb)
+# ================= MAIN LOOP =================
+try:
+    while True:
+        # Always validate the camera frame before processing it
+        success, img = cap.read()
 
-    if result.multi_hand_landmarks:
-        for hand in result.multi_hand_landmarks:
-            lm_list = []
+        if not success or img is None or img.size == 0:
+            print("Camera frame unavailable. Reconnecting...")
+            cap.release()
+            time.sleep(0.5)
 
-            for id, lm in enumerate(hand.landmark):
-                h, w, c = img.shape
-                cx, cy = int(lm.x * w), int(lm.y * h)
-                lm_list.append((id, cx, cy))
+            try:
+                cap = open_camera()
+                reset_tracking()
+                continue
+            except RuntimeError as error:
+                print(error)
+                break
 
-            x1, y1 = lm_list[8][1], lm_list[8][2]
-            x2, y2 = lm_list[6][1], lm_list[6][2]
+        img = cv2.flip(img, 1)
+        img = cv2.resize(img, (WIDTH, HEIGHT))
 
-            x3, y3 = lm_list[12][1], lm_list[12][2]
-            x4, y4 = lm_list[10][1], lm_list[10][2]
+        # ================= TOOLBAR =================
+        cv2.rectangle(img, (0, 0), (100, 50), (0, 0, 255), -1)
+        cv2.rectangle(img, (100, 0), (200, 50), (0, 255, 0), -1)
+        cv2.rectangle(img, (200, 0), (300, 50), (255, 0, 0), -1)
+        cv2.rectangle(img, (300, 0), (400, 50), (0, 0, 0), -1)
 
-            # ✋ Thumb
-            thumb_x, thumb_y = lm_list[4][1], lm_list[4][2]
+        cv2.putText(
+            img, "RED", (10, 32),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+            (255, 255, 255), 2, cv2.LINE_AA
+        )
 
-            # 📏 Brush size
-            distance = get_distance(x1, y1, thumb_x, thumb_y)
-            brush_size = int(np.interp(distance, [20, 200], [1, 20]))
+        cv2.putText(
+            img, "GREEN", (105, 32),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.58,
+            (0, 0, 0), 2, cv2.LINE_AA
+        )
 
-            cv2.circle(img, (x1, y1), 10, (0,255,0), -1)
+        cv2.putText(
+            img, "BLUE", (208, 32),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+            (255, 255, 255), 2, cv2.LINE_AA
+        )
 
-            # 🎨 Color selection
-            if y1 < 50:
-                prev_x, prev_y = 0, 0
+        cv2.putText(
+            img, "ERASE", (305, 32),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.58,
+            (255, 255, 255), 2, cv2.LINE_AA
+        )
 
-                if 0 < x1 < 100:
-                    color = (0,0,255)
-                elif 100 < x1 < 200:
-                    color = (0,255,0)
-                elif 200 < x1 < 300:
-                    color = (255,0,0)
-                elif 300 < x1 < 400:
-                    color = (0,0,0)
+        # ================= HAND TRACKING =================
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        result = hands.process(rgb)
+
+        tracking_message = "Show your hand to the camera"
+
+        if result.multi_hand_landmarks:
+            hand = result.multi_hand_landmarks[0]
+            landmarks = hand.landmark
+
+            tracking_message = "HAND DETECTED"
+
+            def get_point(index):
+                px = int(landmarks[index].x * WIDTH)
+                py = int(landmarks[index].y * HEIGHT)
+
+                px = max(0, min(WIDTH - 1, px))
+                py = max(0, min(HEIGHT - 1, py))
+
+                return px, py
+
+            index_tip = get_point(8)
+            index_joint = get_point(6)
+            middle_tip = get_point(12)
+            middle_joint = get_point(10)
+            thumb_tip = get_point(4)
+
+            raw_x, raw_y = index_tip
+
+            # Smooth fingertip movement
+            if smooth_x is None:
+                smooth_x, smooth_y = raw_x, raw_y
+            else:
+                smooth_x += SMOOTHING * (raw_x - smooth_x)
+                smooth_y += SMOOTHING * (raw_y - smooth_y)
+
+            x = int(smooth_x)
+            y = int(smooth_y)
+
+            # Dynamic brush size
+            distance = get_distance(
+                raw_x, raw_y, thumb_tip[0], thumb_tip[1]
+            )
+
+            brush_size = int(
+                np.interp(distance, [15, 150], [3, 12])
+            )
+            brush_size = max(3, min(brush_size, 12))
+
+            cv2.circle(img, (x, y), 8, (0, 255, 255), -1)
+
+            # ================= COLOR SELECTION =================
+            if raw_y < 55 and raw_x < 400:
+                finish_stroke()
+                reset_tracking()
+
+                if raw_x < 100:
+                    color = (0, 0, 255)
+                elif raw_x < 200:
+                    color = (0, 255, 0)
+                elif raw_x < 300:
+                    color = (255, 0, 0)
+                else:
+                    color = (0, 0, 0)
 
             else:
-                index_up = y1 < y2
-                middle_up = y3 < y4
+                index_up = index_tip[1] < index_joint[1]
+                middle_up = middle_tip[1] < middle_joint[1]
 
+                # Raise index finger and fold middle finger to draw
                 if index_up and not middle_up:
-                    if prev_x != 0 and prev_y != 0:
-                        current_stroke.append((prev_x, prev_y, x1, y1, color, brush_size))
-                        cv2.line(canvas, (prev_x, prev_y), (x1, y1), color, brush_size)
+                    tracking_message = "DRAWING - move index finger"
 
-                    prev_x, prev_y = x1, y1
+                    if prev_x is not None:
+                        gap = get_distance(prev_x, prev_y, x, y)
 
+                        if gap <= 80:
+                            segment = (
+                                prev_x, prev_y, x, y,
+                                color, brush_size
+                            )
+                            current_stroke.append(segment)
+
+                            draw_smooth_line(
+                                canvas, prev_x, prev_y, x, y,
+                                color, brush_size
+                            )
+                        else:
+                            finish_stroke()
+
+                    prev_x, prev_y = x, y
+
+                # Raise both index and middle fingers to stop drawing
                 elif index_up and middle_up:
-                    cv2.circle(canvas, (x1, y1), 20, (0,0,0), -1)
-                    prev_x, prev_y = 0, 0
+                    finish_stroke()
+                    reset_tracking()
+                    tracking_message = "DRAWING PAUSED"
 
                 else:
-                    # Save stroke when drawing stops
-                    if len(current_stroke) > 0:
-                        strokes.append(current_stroke)
-                        current_stroke = []
+                    finish_stroke()
+                    reset_tracking()
+                    tracking_message = "Raise index finger only to draw"
 
-                    prev_x, prev_y = 0, 0
+            mp_draw.draw_landmarks(
+                img, hand, mp_hands.HAND_CONNECTIONS
+            )
 
-            mp_draw.draw_landmarks(img, hand, mp_hands.HAND_CONNECTIONS)
+        else:
+            finish_stroke()
+            reset_tracking()
 
-    else:
-        prev_x, prev_y = 0, 0
+        # ================= DISPLAY =================
+        output = cv2.add(img, canvas)
 
-    img = cv2.add(img, canvas)
+        status_color = (
+            (0, 255, 0)
+            if result.multi_hand_landmarks
+            else (0, 165, 255)
+        )
 
-    cv2.imshow("Air Drawing Advanced", img)
+        cv2.putText(
+            output, tracking_message, (10, 78),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+            status_color, 2, cv2.LINE_AA
+        )
 
-    key = cv2.waitKey(1)
+        cv2.putText(
+            output,
+            "U: Undo | C: Clear | S: Save | V: Voice | ESC: Exit",
+            (8, HEIGHT - 12),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.43,
+            (255, 255, 255), 1, cv2.LINE_AA
+        )
 
-    # 🎤 Voice
-    if key == ord('v'):
-        command = get_voice_command()
+        cv2.imshow("Air Drawing Advanced", output)
+        key = cv2.waitKey(1) & 0xFF
 
-        if "red" in command:
-            color = (0,0,255)
-        elif "green" in command:
-            color = (0,255,0)
-        elif "blue" in command:
-            color = (255,0,0)
-        elif "erase" in command:
-            color = (0,0,0)
+        # ================= KEYBOARD CONTROLS =================
+        if key == ord('v'):
+            finish_stroke()
+            reset_tracking()
 
-    # ↩️ UNDO FEATURE
-    elif key == ord('u'):
-        if strokes:
-            strokes.pop()
+            command = get_voice_command()
 
-            canvas = np.zeros((480, 640, 3), dtype=np.uint8)
+            if "red" in command:
+                color = (0, 0, 255)
+            elif "green" in command:
+                color = (0, 255, 0)
+            elif "blue" in command:
+                color = (255, 0, 0)
+            elif "erase" in command or "black" in command:
+                color = (0, 0, 0)
+            elif "undo" in command:
+                if strokes:
+                    strokes.pop()
+                    redraw_canvas()
+            elif "clear" in command:
+                clear_canvas()
 
-            for stroke in strokes:
-                for (x1, y1, x2, y2, color, brush) in stroke:
-                    cv2.line(canvas, (x1, y1), (x2, y2), color, brush)
+        elif key == ord('u'):
+            finish_stroke()
 
-    # 🧹 Clear
-    elif key == ord('c'):
-        canvas = np.zeros((480, 640, 3), dtype=np.uint8)
-        strokes = []
-        current_stroke = []
+            if strokes:
+                strokes.pop()
+                redraw_canvas()
 
-    # 💾 Save
-    elif key == ord('s'):
-        cv2.imwrite("drawing.png", canvas)
+            reset_tracking()
 
-    # ❌ Exit
-    elif key == 27:
-        break
+        elif key == ord('c'):
+            clear_canvas()
 
-cap.release()
-cv2.destroyAllWindows()               
+        elif key == ord('s'):
+            finish_stroke()
+
+            if cv2.imwrite("drawing.png", canvas):
+                print("Drawing saved as drawing.png")
+            else:
+                print("Unable to save drawing.")
+
+        elif key == 27:
+            break
+
+finally:
+    cap.release()
+    hands.close()
+    cv2.destroyAllWindows()
+                                        
