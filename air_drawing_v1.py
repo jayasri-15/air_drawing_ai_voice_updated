@@ -73,6 +73,32 @@ current_stroke = []
 
 recognizer = sr.Recognizer()
 
+# Set to a microphone index printed at startup if the default microphone
+# is not the microphone you want. Keep None to use the Windows default.
+MIC_DEVICE_INDEX = None
+
+# Text displayed on the webcam window for voice feedback
+voice_message = "Press V for voice command"
+
+
+# ================= MICROPHONE CHECK =================
+def show_microphones():
+    print("\nAvailable microphones:")
+    try:
+        microphone_names = sr.Microphone.list_microphone_names()
+
+        if not microphone_names:
+            print("No microphones were found by SpeechRecognition.")
+            return
+
+        for index, name in enumerate(microphone_names):
+            print(f"{index}: {name}")
+
+        print("Using Windows default microphone." if MIC_DEVICE_INDEX is None
+              else f"Using microphone index {MIC_DEVICE_INDEX}.")
+    except Exception as error:
+        print("Could not list microphones:", error)
+
 
 # ================= HELPER FUNCTIONS =================
 def get_distance(x1, y1, x2, y2):
@@ -125,16 +151,41 @@ def redraw_canvas():
 
 def get_voice_command():
     try:
-        with sr.Microphone() as source:
-            print("Listening...")
-            recognizer.adjust_for_ambient_noise(source, duration=0.3)
+        # Use the selected microphone index, or Windows default if None.
+        with sr.Microphone(device_index=MIC_DEVICE_INDEX) as source:
+            print("Listening... Speak now.")
+
+            # Calibrate for surrounding room noise before listening.
+            recognizer.adjust_for_ambient_noise(source, duration=1)
+
+            print("Microphone energy threshold:", recognizer.energy_threshold)
+
             audio = recognizer.listen(
-                source, timeout=3, phrase_time_limit=2
+                source,
+                timeout=10,
+                phrase_time_limit=5
             )
 
-        command = recognizer.recognize_google(audio).lower()
+        print("Audio captured. Converting speech to text...")
+        command = recognizer.recognize_google(audio).lower().strip()
         print("You said:", command)
         return command
+
+    except sr.WaitTimeoutError:
+        print("No speech detected before timeout. Press V and speak immediately.")
+        return ""
+
+    except sr.UnknownValueError:
+        print("Speech was captured, but Google could not understand it.")
+        return ""
+
+    except sr.RequestError as error:
+        print("Google speech service/network error:", error)
+        return ""
+
+    except OSError as error:
+        print("Microphone/device error:", error)
+        return ""
 
     except Exception as error:
         print("Voice command unavailable:", error)
@@ -148,6 +199,10 @@ def clear_canvas():
     strokes = []
     current_stroke = []
     reset_tracking()
+
+
+# Print microphone information once when the project starts.
+show_microphones()
 
 
 # ================= MAIN LOOP =================
@@ -328,6 +383,13 @@ try:
             status_color, 2, cv2.LINE_AA
         )
 
+        # Display the last recognized voice command on the webcam.
+        cv2.putText(
+            output, voice_message, (10, 110),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.48,
+            (0, 255, 255), 1, cv2.LINE_AA
+        )
+
         cv2.putText(
             output,
             "U: Undo | C: Clear | S: Save | V: Voice | ESC: Exit",
@@ -346,20 +408,40 @@ try:
 
             command = get_voice_command()
 
-            if "red" in command:
-                color = (0, 0, 255)
-            elif "green" in command:
-                color = (0, 255, 0)
-            elif "blue" in command:
-                color = (255, 0, 0)
-            elif "erase" in command or "black" in command:
-                color = (0, 0, 0)
-            elif "undo" in command:
-                if strokes:
-                    strokes.pop()
-                    redraw_canvas()
-            elif "clear" in command:
-                clear_canvas()
+            if command:
+                voice_message = "You said: " + command
+
+                if "red" in command:
+                    color = (0, 0, 255)
+                    voice_message = "Red color selected"
+
+                elif "green" in command:
+                    color = (0, 255, 0)
+                    voice_message = "Green color selected"
+
+                elif "blue" in command:
+                    color = (255, 0, 0)
+                    voice_message = "Blue color selected"
+
+                elif "erase" in command or "black" in command:
+                    color = (0, 0, 0)
+                    voice_message = "Eraser selected"
+
+                elif "undo" in command:
+                    if strokes:
+                        strokes.pop()
+                        redraw_canvas()
+                    voice_message = "Undo command"
+
+                elif "clear" in command:
+                    clear_canvas()
+                    voice_message = "Canvas cleared"
+
+                else:
+                    voice_message = "You said: " + command + " (no action)"
+
+            else:
+                voice_message = "No speech detected - try again"
 
         elif key == ord('u'):
             finish_stroke()
@@ -372,6 +454,7 @@ try:
 
         elif key == ord('c'):
             clear_canvas()
+            voice_message = "Canvas cleared"
 
         elif key == ord('s'):
             finish_stroke()
@@ -388,4 +471,3 @@ finally:
     cap.release()
     hands.close()
     cv2.destroyAllWindows()
-                                        
